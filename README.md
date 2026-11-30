@@ -1,12 +1,22 @@
 # Agentic CVE Patching
 
-A **Supervisor agent** orchestrating specialist agents per CVE: a console UI, an
-XGBoost risk model on OpenShift, a Milvus + Llama Stack RAG store, and
-remediation executed by an Automation Orchestrator workflow.
+One console, three sides, the same shape on each: **find** a CVE, **assess** where it matters, **prepare** a checked
+change, **run** it through an Automation Orchestrator (AO) workflow driving Ansible Automation Platform (AAP), with
+**production behind a person**, then **verify** the result independently. The header toggle switches between them:
+
+| Side | A CVE in… | Found by | The fix | Run by | Verified by |
+|---|---|---|---|---|---|
+| **[Infrastructure](#infrastructure)** | RHEL packages on hosts | Red Hat Insights (Lightspeed) | a dnf update, planned per host with a risk score (XGBoost) and patch history (RAG) | AO "RHEL CVE Remediation", AAP | `dnf updateinfo` on the host, then a health check and rollback route |
+| **[Applications](#applications)** | Java libraries in apps on RHEL servers | a Red Hat Lightwell build arriving in Nexus | the jars swapped for the Lightwell build (or the app rebuilt from source), tested in a pod first | AO "App Patch v2", AAP, OpenShift Pipelines | the app's `/health` naming the new jars |
+| **[Containers](#containers-red-hat-acs)** | Java libraries inside running container images | Red Hat Advanced Cluster Security (ACS) | the image rebuilt with the Lightwell jars, scanned (`roxctl`), signed (cosign), rolled out through GitOps (Argo CD) | AO "Container Patch", AAP, OpenShift Pipelines | ACS reporting the new image and component versions |
+
+Infrastructure is built around a **Supervisor agent** and four specialist agents (below); Applications and
+Containers use the same pattern with their own intake, impact and change agents. Every side has a **demo mode**
+(staged data, nothing contacted) and a **live mode** (real endpoints, no fallback), a **Patch runs** history, a
+presenter's guide, and a section in the **ROI report**.
 
 > **New here?** Start with **[QUICKSTART.md](QUICKSTART.md)** — clone to running
-> in about a minute, no cluster and no credentials, with a walkthrough of both
-> demo CVEs.
+> in about a minute, no cluster and no credentials.
 
 ```bash
 ./demo.sh            # staged data, no network          → see Demo mode
@@ -19,10 +29,10 @@ Both open <http://127.0.0.1:8788>.
 
 | | |
 |---|---|
-| [Architecture](#architecture) | The agents, what is built, what lives in Automation Orchestrator |
-| [Demo mode](#demo-mode) | Run it with nothing installed. What is staged, what is not real |
+| [Architecture](#architecture) | The agents on each side, what is built here, what lives in Automation Orchestrator |
+| [Demo mode](#demo-mode) | Run it with nothing installed. What is staged on each side, what is not real |
 | [Live mode](#live-mode) | Prerequisites, one-command setup, and running it on your laptop or on the cluster |
-| [Using the console](#using-the-console) | The flow, the left panel, the settings panel, the CLI |
+| [Using the console](#using-the-console) | [Infrastructure](#infrastructure), [Applications](#applications), [Containers](#containers-red-hat-acs), the dashboard, the presenter's guide, the CLI |
 | [Configuration](#configuration) | Every switch, and where it is set |
 | [ROI report](#roi-report) | What is measured, what is assumed, and how the two are kept apart |
 | [The learning loop](#the-learning-loop) | Agent 4 — feeding outcomes back to RAG and the model |
@@ -31,6 +41,13 @@ Both open <http://127.0.0.1:8788>.
 | [Repository layout](#repository-layout) | Where everything lives |
 
 ## Architecture
+
+The console (`agentic-patching.py`, one Python process with no dependencies to install) serves the page and the API
+for all three sides: `agentic-patching.py` for Infrastructure, `appv2.py` for Applications, `ctr.py` for Containers.
+Everything that changes a machine, a repository or a cluster runs in an AO workflow driving AAP job templates; the
+console decides, explains and follows, and never patches anything itself.
+
+### Infrastructure: the Supervisor and its agents
 
 ![architecture](multi-agent/architecture.jpg)
 
@@ -56,6 +73,25 @@ Jam`, derived from the lab's own: the AI triage agent is removed, because
 the console's risk score already decides the route, and a verification step
 is added after each remediation. A copy is committed at
 [`ao-setup/demojam_lab_workflow.json`](ao-setup/demojam_lab_workflow.json).
+
+### Applications: from a Nexus build to the servers
+
+A Nexus poller notices a new `.rhlw-` build of a library version the apps run. The **intake** agent asks the Lightwell
+API which CVEs that exact build fixes; the **impact** agent finds every app site running the version it replaces (the
+app BOMs, `app-data/bom/`); the **playbook** agent drafts the change (an LLM draft, replaced by a template if it fails
+the checks). **Run** starts one AO "App Patch v2" execution per site: commit to Gitea, a test in a pod on OpenShift
+Pipelines (*Swap libraries* or *Rebuild from source*), the approval gate for live sites, then AAP swaps the jars on the
+RHEL server and checks `/health`, rolling back on failure. Workflow: [`ao-setup/app_v2_workflow.json`](ao-setup/app_v2_workflow.json).
+
+### Containers: from ACS to a verified rollout
+
+The same Lightwell builds, found by **ACS** inside running images. **Intake** asks ACS one targeted question per build
+(never "scan every image"); **assess** turns the deployments running the image into the sites (env, replicas, risk,
+window); **prepare** writes the change (every Lightwell build for the image in one rebuild, GitOps by digest) and
+checks it. **Run** starts one AO "Container Patch" execution per deployment: commit to GitLab, one Tekton build
+(Maven through Nexus, buildah, `roxctl image check`, cosign), the digest pinned in GitOps and synced by Argo CD, rollout
+health, then ACS verifies the deployment runs every planned build; production waits for approval. Workflow:
+[`ao-setup/ctr_workflow.json`](ao-setup/ctr_workflow.json).
 
 ---
 
@@ -90,6 +126,13 @@ The two CVEs route differently on purpose, so one sitting covers both branches:
   at the approval gate.
 - **CVE-2024-1086** (CVSS 7.8) — both hosts fall below it and patch unattended.
 
+**Applications** stages three Lightwell builds in place of Nexus, saved Lightwell and osv.dev answers, the app
+inventory and its reasoning, and simulates the App Patch v2 run and the test in a pod, with one live site
+(workflow-engine on edge-site-1) staged to fail its health check and roll back.
+
+**Containers** answers ACS from fixtures shaped like its API (images, deployments, alerts) and simulates the
+Container Patch run, gate included. The intake, the assessment and the change checks run for real on the fixtures.
+
 ### What is not real
 
 **Nothing is ever patched.** A simulated run pauses at the approval gate and
@@ -104,7 +147,7 @@ moved: every substitution is logged to `/tmp/demo-console.log`, named in the
 agent trace on screen, and carried on the API as `degraded` / `source` /
 `simulated`. Set `LABEL_SOURCES=1` to put the marks back on the page.
 
-Simulated runs persist to `runs/simulated.json` so **Patch runs** survives a
+Simulated Infrastructure runs persist to `runs/simulated.json` so **Patch runs** survives a
 restart. Delete that file to reset.
 
 ---
@@ -117,6 +160,11 @@ fails the run and names itself.
 There is deliberately no third mode mixing real endpoints with stored defaults.
 That combination produces the one artefact an operator must not be handed: a
 patch plan that looks measured but is partly fabricated.
+
+The steps below set up the **Infrastructure** side. Each of the other sides has its own live setup, which can live on
+a different cluster: [Applications live setup](#live-setup) and [Containers live setup](#containers-live-setup). A
+side whose settings are blank stays out of the way (Containers, for example, answers from fixtures until `ACS_URL` is
+set).
 
 ### 1. Prerequisites
 
@@ -289,6 +337,14 @@ timeout chain and what it does not deploy.
 
 ## Using the console
 
+The header toggle, **Infrastructure | Applications | Containers**, picks the side; the URL follows it (`#apps-v2`,
+`#containers`). The header icons are shared: the **dashboard** (tiles), the **presenter's guide** (book), **How to
+run** (a flow diagram per side, live and demo), the **settings** (gear) and **Calculate ROI**. Each side keeps its
+own run and its own **Patch runs** history. Applications and Containers save their run to `runs/` in live mode and
+pick it up after a console restart; an Infrastructure assessment lives in memory (its runs are read back from AO).
+
+### Infrastructure
+
 Hit **Assess** on a CVE row, review the patch plan, then dispatch it.
 
 **Known-exploited CVEs come first.** Insights flags a CVE `known_exploit` when Red Hat has evidence it is exploited in
@@ -376,8 +432,8 @@ steps once (verify, health check, rollback, gate) and cached, so a rolled-back o
 patched.
 
 **Calculate ROI** is in the page header rather than on this view, because the
-report covers both halves of the console. It appears as soon as *either* side
-has run something and opens a third full-width destination; the toggle still
+report covers every side of the console. It appears as soon as *any* side
+has run something and opens a full-width destination; the toggle still
 reads as the side you came from, and **Close** or `Esc` goes back to it.
 
 **Elapsed is workflow time, not wall clock.** Any wait at the approval gate
@@ -483,7 +539,7 @@ socket is already open by the time the panel can reach the process.
 
 ### Applications
 
-The second option on the header toggle, **Infrastructure | Applications**. (An earlier Applications side, a
+The second option on the header toggle, **Infrastructure | Applications | Containers**. (An earlier Applications side, a
 dependency scanner that clones a repository and rebuilds it, is hidden from the UI; its code is still in `lightwell/`
 and `appv2.py` is the side shown. Code and API paths keep the name *v2*: `appv2.py`, `/api/v2/…`, the AO workflow
 "App Patch v2".) It starts from the other end: a Lightwell build lands in Nexus, and the console patches the
@@ -846,8 +902,8 @@ apps are patched on servers that never were, and old hosts summarised as this la
 
 ### Containers (Red Hat ACS)
 
-The third side of the toggle, **Infrastructure | Applications | Containers** (`#containers`, code in `ctr.py`), takes a
-CVE in a running container image from finding to a verified rollout, the same way the other two sides do. It is live
+The third side of the toggle (`#containers`, code in `ctr.py`) takes a CVE in a running container image from finding
+to a verified rollout, the same way the other two sides do. It is live
 end to end: ACS for intake and verification, AO "Container Patch" and eight AAP templates for the run, OpenShift
 Pipelines for the build, GitLab and Argo CD for the rollout.
 
@@ -897,6 +953,11 @@ deployed: the second use case shows the gate refusing, not a rollout.
 separate copy, and a swap changes nothing in git. Assess names the Applications run that patched the app's servers.
 After **Rebuild from source**, the pom.xml fix is already in branch `fix/<run>`.
 
+**Patch runs** (top right) lists every finished Containers run, newest first: the image and its Lightwell builds, the
+deployments, the result and how long it took, with the open run on top. A row opens the run read-only (deployments,
+stages, evidence, change, result). Runs are kept in `runs/ctr-history.jsonl`; runs from before details were kept were
+rebuilt from their AAP jobs, and say that risk and reasoning were not recorded.
+
 **Run it again:** Settings → Advanced → *Containers demo* → **Reset…** puts every Containers deployment back on its
 original image (the AAP job `CTR - Reset Demo` pins each app's first build, the PipelineRun labelled
 `ctr/purpose=seed`, in GitOps; Argo CD syncs) and clears the run, so ACS finds the old jars and the use cases can be
@@ -940,18 +1001,19 @@ commit in `telco/gitops` and the Argo CD app, the run is in AO and the jobs in A
 ### Dashboard
 
 The tiles icon in the header opens the operations dashboard in the console itself (a destination like the ROI
-report, `#dashboard`, `#dashboard/apps`), on the side the toggle is on; while it is up the toggle switches its side.
+report, `#dashboard`, `#dashboard/apps`, `#dashboard/containers`), on the side the toggle is on; while it is up the toggle switches its side.
 **← Console** (or Escape) leaves it; the tiles icon opens it again. **New window**
 opens the dashboard on the same side in its own window, for a second screen. It reads by flow: a platform health strip, headline numbers,
 four lanes (**Decide → Running → Done today → Problems**), an exposure matrix (hosts × CVEs for Infrastructure, app
-sites × libraries for Applications, each cell marked patched, waiting, fix available or no fix) and a 24-hour activity
-ribbon. **It shows demo data for now** (marked *Demo data*; the page makes no API calls); each box names the console
+sites × libraries for Applications, deployments × components for Containers, each cell marked patched, waiting, fix
+available or no fix) and a 24-hour activity ribbon. **It shows demo data for now** (marked *Demo data*; the page makes no API calls); each box names the console
 endpoint that would feed it live.
 
 ### Demo guide
 
-The book icon beside the gear opens the presenter's guide, with a tab per side: **Infrastructure** (seven beats) and
-**Applications · live** (a ten-minute act on the spring-webmvc fix). Each keeps the thing to click and the line
+The book icon beside the gear opens the presenter's guide, with a tab per side: **Infrastructure** (seven beats),
+**Applications · live** (a ten-minute act on the spring-webmvc fix) and **Containers · ACS** (the 11-step flow, five
+beats on workflow-engine, inventory-service as the case where the scan gate says no, and how to reset between demos). Each keeps the thing to click and the line
 to say apart, the questions that actually get asked with answers, and a **Do not say** list of the claims this repo
 cannot back. The guide opens on the side the console is on, and the ⧉ button moves it into its own window for a
 second screen.
@@ -988,9 +1050,10 @@ MODE=live ./agentic-patching.py serve       # live
 
 ## Configuration
 
-Every row below is also a row in the settings panel. Applications has its own group there (`APPV2_OSV`,
-`NEXUS_*`, `APP_VECTOR_DB_ID`, `GITEA_REPO`, `AO_APP_V2_WORKFLOW`); its keys are listed in the Applications
-*Live setup* table above.
+Every row below is also a row in the settings panel, and covers the Infrastructure side. Applications has its own
+group there (`APPV2_OSV`, `NEXUS_*`, `APP_VECTOR_DB_ID`, `GITEA_REPO`, `AO_APP_V2_WORKFLOW`); its keys are listed in
+the Applications *Live setup* table above. Containers reads `ACS_URL`, `ACS_TOKEN`, `ACS_VERIFY_TLS`,
+`CTR_NAMESPACES`, `CTR_GITLAB_URL` / `_TOKEN` and the optional `CTR_*` keys listed under *Containers live setup*.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -1019,14 +1082,15 @@ Every row below is also a row in the settings panel. Applications has its own gr
 ## ROI report
 
 **Calculate ROI** (`POST /api/roi`) compares what the console actually did
-against doing the same work by hand. The Applications half prices the run on screen if it has sent the fix to a site,
-and otherwise the newest finished run that did (the page says so), so it does not vanish when the run on screen was
-only assessed or the console has restarted. Two kinds of number meet there, and the
+against doing the same work by hand, with a section per side that has run something: **Infrastructure** (the
+dispatched plan), **Applications** and **Containers**. Applications and Containers price the run on screen once it
+has reached a site or deployment, and otherwise the newest finished run that did (the page says so), so neither
+vanishes when the run on screen was only assessed or the console has restarted. Two kinds of number meet there, and the
 page keeps them apart because they carry very different warranties.
 
 | | |
 |---|---|
-| **Measured** | Host count, how many stopped at the gate, assessment duration, execution durations; on the other side, repository and component counts, distinct advisories, and the scan and remediation clocks. This run's own clock — but a clock only measures patching if something was patched. Demo mode times `DEMO_LATENCY`; live mode with AO unreachable times a failover. Either way the report sets `illustrative` and `illustrative_reason` (`offline` or `simulated`). |
+| **Measured** | Host count, how many stopped at the gate, assessment duration, execution durations; on Applications, apps, library changes, advisories and sites; on Containers, images, Lightwell builds, CVEs and deployments, and how many were patched. This run's own clock — but a clock only measures patching if something was patched. Demo mode times `DEMO_LATENCY`; live mode with AO unreachable times a failover. Either way the report sets `illustrative` and `illustrative_reason` (`offline` or `simulated`). |
 | **Assumed** | The manual baseline, all of it. The manual run never happened, so there is no clock to read it off. It lives in `fallbacks.py`, is itemised in the response, and is listed on the page with the setting key beside each figure. |
 
 The comparison counts the operator's review time **against** the automated side.
@@ -1034,11 +1098,11 @@ An approval gate is not free, and a chart that treats it as free is a sales
 slide. Machine time is not priced at all — an engineer-hour and a
 container-second do not convert.
 
-### Both sides, one report
+### Every side, one report
 
-The report has an **Infrastructure** section and an **Applications** section (the Lightwell fix taken to its
-sites, priced from both sets of sliders; see `roi_appv2()`), each against its own baseline, plus a shared record
-below them. Either may be absent and the page says so; only the empty case is an error. The hidden dependency
+The report has an **Infrastructure** section, an **Applications** section (the Lightwell fix taken to its sites,
+priced from both sets of sliders; see `roi_appv2()`) and a **Containers** section (the image rebuild taken to its
+deployments; see `roi_ctr()`), each against its own baseline, plus a shared record below them. Either may be absent and the page says so; only the empty case is an error. The hidden dependency
 scanner's own **Application** section, described below, still appears if a scan has run.
 
 The two are kept apart to the last line. They are added **in hours and in
@@ -1057,16 +1121,17 @@ and holds each subset to its whole — nothing trusts the sender. The scanner
 sends **counts only**, never minutes or money: the server owns the baseline
 and the arithmetic, so there is one implementation of it.
 
-**The honest denominator.** Both halves are costed over the *whole job*, not
-over the part the automation got to. On the application side that is the whole
+**The honest denominator.** Every side is costed over the *whole job*, not
+over the part the automation got to. For the dependency scanner that is the whole
 scan scope — every advisory read, every vulnerable component bumped, every
 repository built and merged. On the infrastructure side it is every host the
 CVE affects, read off the assessed plan rather than off the subset an operator
-ticked at dispatch. Everything the automation did not finish is then priced at
+ticked at dispatch. On Applications and Containers it is every site or deployment
+the run was sent to; and a Containers run that patched none is charged the whole job. Everything the automation did not finish is then priced at
 the manual rate and charged **against** the automated side, itemised on the
 page as *Still left by hand*.
 
-The test for "finished" is deliberately strict on both sides, because the
+The test for "finished" is deliberately strict on every side, because the
 machine does not care why it is still vulnerable. Only a repository that built
 green **and was pushed** counts as fixed: a failed build delivered nothing, and
 a green build that was never pushed left the repository byte-identical. Only a
@@ -1085,17 +1150,17 @@ corrects itself as the work gets done, which is the point.
 | Card | What it answers |
 |---|---|
 | **Assumptions** | A slider per assumption, grouped by side. Move one and everything below recomputes. A group whose side has not run is dropped, not greyed. |
-| Headline | Labour and engineer time saved across both sides, and what the report ran against. |
+| Headline | Labour and engineer time saved across every side that ran, and what the report ran against. |
 | *Per side* — Headline | Labour saved, engineer time saved, the effort ratio, and how much needed a person. |
-| *Per side* — Where the effort goes | Both paths broken down by activity, on one scale. On either side the automated bar carries the work the run did not finish, as *Still left by hand*. |
-| *Per side* — How it scales | More hosts on one CVE; or more repositories at this scan's advisories and components per repository. |
+| *Per side* — Where the effort goes | Both paths broken down by activity, on one scale. On every side the automated bar carries the work the run did not finish, as *Still left by hand*. |
+| *Per side* — How it scales | More hosts on one CVE; more sites for one Applications fix; more deployments for one image. |
 | *Per side* — How wrong could this be | Break-even: how far the assumptions must move before the conclusion flips. |
 | *Per side* — Time to remediation | Exposure window, measured, stated against the policy deadline. On the application side this is also where pre-disclosure coverage is reported — the only figure on the page that can go negative, and the one the infrastructure side cannot produce at all. |
 | What this is up against | The remediation clock to scale, and the day-7 ceiling as a hundred dots. The one inverted card — nothing on it is ours. |
 | Measured, not modelled | The published record, each figure chipped with who measured it, plus the sliders scored against it. |
 | How the industry sees this | Where supervised agentic remediation sits, including the case against it. |
 | Across every run so far | The same arithmetic over the whole run store. Infrastructure only — the scanner keeps no run store. |
-| Paying for itself | What it takes to cover `ROI_PLATFORM_COST`, and how much both sides together have recovered. |
+| Paying for itself | What it takes to cover `ROI_PLATFORM_COST`, and how much every side together has recovered. |
 
 ### How it is kept honest
 
@@ -1315,6 +1380,8 @@ Listed so they are not re-raised as bugs.
   searches return no hits with no error. Run `ingest.py --ensure` after any
   restart; see [rag-setup/README.md](rag-setup/README.md).
 - No scheduler service exists; the maintenance window is configuration.
+- **Applications** and **Containers** have their own known gaps, listed under *When it goes wrong* and *Known gaps
+  (Containers)* in their sections. The dashboard is demo data on every side.
 
 ---
 
@@ -1346,7 +1413,7 @@ communication.py           agent 3 — renders the patch status report
 results.py                 agent 4 — feeds outcomes back to RAG + training data
 pdf.py                     minimal stdlib PDF writer (no reportlab)
 frontend/
-  index.html               the console: Infrastructure · Applications (the earlier scanner side is hidden)
+  index.html               the console: Infrastructure · Applications · Containers (the earlier scanner side is hidden)
 ao-setup/
   create-ao-objects.sh     creates AO credentials + integrations from .env
   create-ao-workflow.sh    imports the workflow below and publishes it
