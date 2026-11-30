@@ -47,6 +47,11 @@ for all three sides: `agentic-patching.py` for Infrastructure, `appv2.py` for Ap
 Everything that changes a machine, a repository or a cluster runs in an AO workflow driving AAP job templates; the
 console decides, explains and follows, and never patches anything itself.
 
+Each side below has its **live-mode component diagram**, the same drawing as the console's *How to run* panel (the
+icon beside the book). The top row is the products the side calls, the bottom row its steps, and each numbered arrow
+is one call, described under it. Red: a Red Hat product. Blue: an agent running in this console. Amber: where a
+person decides. Grey: everything else. In demo mode every red and grey box is replaced by staged data.
+
 ### Infrastructure: the Supervisor and its agents
 
 ![architecture](multi-agent/architecture.jpg)
@@ -74,6 +79,11 @@ the console's risk score already decides the route, and a verification step
 is added after each remediation. A copy is committed at
 [`ao-setup/demojam_lab_workflow.json`](ao-setup/demojam_lab_workflow.json).
 
+**Components, live mode:** Red Hat Lightspeed (Insights) for the CVEs and hosts, the risk model (XGBoost on OpenShift
+AI) and the patch-history store (Llama Stack over Milvus), Automation Orchestrator, AAP and the RHEL hosts.
+
+![How to run, live mode: Infrastructure](docs/images/how-to-run-infrastructure.png)
+
 ### Applications: from a Nexus build to the servers
 
 A Nexus poller notices a new `.rhlw-` build of a library version the apps run. The **intake** agent asks the Lightwell
@@ -82,6 +92,11 @@ app BOMs, `app-data/bom/`); the **playbook** agent drafts the change (an LLM dra
 the checks). **Run** starts one AO "App Patch v2" execution per site: commit to Gitea, a test in a pod on OpenShift
 Pipelines (*Swap libraries* or *Rebuild from source*), the approval gate for live sites, then AAP swaps the jars on the
 RHEL server and checks `/health`, rolling back on failure. Workflow: [`ao-setup/app_v2_workflow.json`](ao-setup/app_v2_workflow.json).
+
+**Components, live mode:** Nexus (a proxy of Lightwell's repository), the Lightwell API, the app BOMs, an LLM, Gitea,
+OpenShift Pipelines, Automation Orchestrator, AAP, the RHEL app servers and Mattermost.
+
+![How to run, live mode: Applications](docs/images/how-to-run-applications.png)
 
 ### Containers: from ACS to a verified rollout
 
@@ -92,6 +107,12 @@ checks it. **Run** starts one AO "Container Patch" execution per deployment: com
 (Maven through Nexus, buildah, `roxctl image check`, cosign), the digest pinned in GitOps and synced by Argo CD, rollout
 health, then ACS verifies the deployment runs every planned build; production waits for approval. Workflow:
 [`ao-setup/ctr_workflow.json`](ao-setup/ctr_workflow.json).
+
+**Components, live mode:** Nexus, Red Hat Advanced Cluster Security (Central and Sensor), GitLab (app repos and the
+GitOps repo), OpenShift Pipelines (Tekton, `roxctl`, cosign), Automation Orchestrator, AAP, OpenShift GitOps (Argo CD),
+the OpenShift namespaces running the apps, and Mattermost.
+
+![How to run, live mode: Containers](docs/images/how-to-run-containers.png)
 
 ---
 
@@ -1445,4 +1466,6 @@ console-app-ocp-setup/
   manifests/               Deployment, Service, Route, PVC
 multi-agent/
   architecture.jpg/.html   architecture diagram (editable source)
+docs/images/               the live-mode How to run diagrams, one per side (captured from the console's
+                           How to run panel; recapture after changing FLOW_INFRA / FLOW_APPV2 / FLOW_CTR)
 ```
